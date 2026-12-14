@@ -1,5 +1,10 @@
 # Changelog for elixir-tdlib
 
+## v0.2.1 (2026-12-14)
+
+* Retry the download of the prebuilt tdlib_json_cli up to 3 times, waiting 10 and 30 seconds between attempts
+* When the download still fails, remove the build manifests of the dependency (`.mix/compile.elixir_scm`, `ebin/tdlib.app`) before raising, so the next build recompiles it and downloads the binary again instead of silently shipping a release without `priv/tdlib_json_cli`
+
 ## v0.2.0 (2026-10-29)
 
 * Update TDLib to 1.8.67 ([tdlib/td@bc9c263](https://github.com/tdlib/td/commit/bc9c263e2bfee06aaab41e82db51a103376030bc), [cli@bf72474](https://github.com/ChatPush/elixir-tdlib/tree/bf72474c73d10dd295f00a3c2771a4431018d1cd/cli))
