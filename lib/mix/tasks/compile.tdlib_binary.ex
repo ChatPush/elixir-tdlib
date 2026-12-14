@@ -11,10 +11,12 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
   `tdlib_binary.exs` has no checksum for the platform, the download is skipped
   and the binary has to be provided via the `:backend_binary` config.
 
-  The download is attempted up to 3 times, waiting 10 and 30 seconds between
-  attempts. If the last attempt fails, the task removes the build manifests
-  that Mix uses to consider the dependency compiled (`.mix/compile.elixir_scm`
-  and `ebin/tdlib.app`) before raising: this compiler runs after `compile.elixir`
+  The download is attempted up to 3 times. Each attempt is given up after
+  45 seconds, and the task waits 10 and 30 seconds between attempts, so a
+  stuck download fails within 3 minutes. If the last attempt fails, the task
+  removes the build manifests that Mix uses to consider the dependency
+  compiled (`.mix/compile.elixir_scm` and `ebin/tdlib.app`) before raising:
+  this compiler runs after `compile.elixir`
   and `compile.app`, which have already written them, and without the cleanup
   the next build would skip the dependency and ship a release without the binary.
 
@@ -33,6 +35,9 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
   @attempts 3
   # Delays before the 2nd and 3rd attempts
   @retry_delays [10_000, 30_000]
+  # A hung attempt is cut here. :httpc also uses this as connect_timeout.
+  # 3 × 45s + 10s + 30s = 2m 55s, under the 3 minute failure budget.
+  @attempt_timeout :timer.seconds(45)
 
   @impl true
   def run(_args) do
@@ -230,7 +235,7 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
     ]
 
     request = {String.to_charlist(url), []}
-    http_opts = [ssl: ssl_opts, autoredirect: true, timeout: :timer.minutes(5)]
+    http_opts = [ssl: ssl_opts, autoredirect: true, timeout: @attempt_timeout]
 
     case :httpc.request(:get, request, http_opts, body_format: :binary) do
       {:ok, {{_, 200, _}, _headers, body}} ->
