@@ -11,6 +11,15 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
   `tdlib_binary.exs` has no checksum for the platform, the download is skipped
   and the binary has to be provided via the `:backend_binary` config.
 
+  The download is attempted up to 3 times. Each attempt is given up after
+  45 seconds, and the task waits 10 and 30 seconds between attempts, so a
+  stuck download fails within 3 minutes. If the last attempt fails, the task
+  removes the build manifests that Mix uses to consider the dependency
+  compiled (`.mix/compile.elixir_scm` and `ebin/tdlib.app`) before raising:
+  this compiler runs after `compile.elixir`
+  and `compile.app`, which have already written them, and without the cleanup
+  the next build would skip the dependency and ship a release without the binary.
+
   Set `TDLIB_SKIP_BINARY_DOWNLOAD=1` to skip the download (e.g. in tests that
   stub the backend).
   """
@@ -23,6 +32,12 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
 
   @manifest "tdlib_binary.exs"
   @release_url "https://github.com/ChatPush/elixir-tdlib/releases/download"
+  @attempts 3
+  # Delays before the 2nd and 3rd attempts
+  @retry_delays [10_000, 30_000]
+  # A hung attempt is cut here. :httpc also uses this as connect_timeout.
+  # 3 × 45s + 10s + 30s = 2m 55s, under the 3 minute failure budget.
+  @attempt_timeout :timer.seconds(45)
 
   @impl true
   def run(_args) do
@@ -55,7 +70,8 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
   end
 
   @doc false
-  def binary_path, do: Path.join(Mix.Project.app_path(), "priv/tdlib_json_cli")
+  def binary_path(build_path \\ Mix.Project.app_path()),
+    do: Path.join(build_path, "priv/tdlib_json_cli")
 
   @doc false
   def platform({:unix, :darwin}, ~c"aarch64-" ++ _), do: "macos-arm64"
@@ -75,8 +91,37 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
     |> elem(0)
   end
 
-  defp ensure_binary(release_tag, platform, sha256) do
-    path = binary_path()
+  @doc false
+  # Makes sure the binary with the given checksum is in `priv/tdlib_json_cli`
+  # of the build path, downloading it if needed.
+  #
+  # On any failure removes the manifests that make Mix consider the dependency
+  # compiled (see `invalidate_build/1`) and re-raises, so the next build
+  # recompiles the dependency and runs this task again instead of shipping
+  # without the binary.
+  #
+  # Options, used by tests:
+  #
+  #   * `:build_path` - where the binary is written and the manifests are
+  #     removed from, defaults to `Mix.Project.app_path/0`
+  #   * `:fetch` - 1-arity function returning `{:ok, binary}` or
+  #     `{:error, reason}`, defaults to `download/1`
+  #   * `:sleep` - 1-arity function called with the retry delay in
+  #     milliseconds, defaults to `Process.sleep/1`
+  def ensure_binary(release_tag, platform, sha256, opts \\ []) do
+    build_path = Keyword.get(opts, :build_path, Mix.Project.app_path())
+
+    try do
+      put_binary(build_path, release_tag, platform, sha256, opts)
+    rescue
+      error ->
+        invalidate_build(build_path)
+        reraise error, __STACKTRACE__
+    end
+  end
+
+  defp put_binary(build_path, release_tag, platform, sha256, opts) do
+    path = binary_path(build_path)
 
     if File.exists?(path) and file_sha256(path) == sha256 do
       # The file may have been copied without the executable bit
@@ -84,12 +129,7 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
       {:noop, []}
     else
       url = "#{@release_url}/#{release_tag}/tdlib_json_cli-#{platform}"
-      Mix.shell().info("Downloading #{url}")
-      binary = download!(url)
-
-      unless sha256(binary) == sha256 do
-        Mix.raise("Checksum mismatch for #{url}: expected #{sha256}, got #{sha256(binary)}")
-      end
+      {:ok, binary} = fetch_binary(url, sha256, opts)
 
       # Write to a temporary file first, so an interrupted build never leaves
       # a truncated binary behind.
@@ -103,7 +143,87 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
     end
   end
 
-  defp download!(url) do
+  @doc false
+  # Downloads the URL and checks its checksum, retrying with delays from
+  # `@retry_delays`. Raises `Mix.Error` when all attempts fail.
+  def fetch_binary(url, sha256, opts \\ []) do
+    fetch = Keyword.get(opts, :fetch, &download/1)
+    sleep = Keyword.get(opts, :sleep, &Process.sleep/1)
+    fetch_attempt(url, sha256, fetch, sleep, 1, [])
+  end
+
+  defp fetch_attempt(url, sha256, fetch, sleep, attempt, errors) do
+    Mix.shell().info("Downloading #{url}, attempt #{attempt} of #{@attempts}")
+
+    case verify(fetch.(url), sha256) do
+      {:ok, binary} ->
+        {:ok, binary}
+
+      {:error, reason} ->
+        Mix.shell().info([:yellow, "Attempt #{attempt} of #{@attempts} failed: #{reason}", :reset])
+
+        if attempt == @attempts do
+          details = [reason | errors] |> Enum.reverse() |> Enum.map_join("\n", &("  * " <> &1))
+          Mix.raise("Failed to download #{url} after #{@attempts} attempts:\n#{details}")
+        else
+          delay = Enum.at(@retry_delays, attempt - 1)
+          Mix.shell().info("Retrying in #{div(delay, 1000)} seconds")
+          sleep.(delay)
+          fetch_attempt(url, sha256, fetch, sleep, attempt + 1, [reason | errors])
+        end
+    end
+  end
+
+  defp verify({:ok, binary}, sha256) do
+    if sha256(binary) == sha256 do
+      {:ok, binary}
+    else
+      {:error, "checksum mismatch, expected #{sha256}, got #{sha256(binary)}"}
+    end
+  end
+
+  defp verify({:error, reason}, _sha256), do: {:error, to_string(reason)}
+
+  @doc false
+  # Removes the files Mix.Dep.Loader reads to consider the dependency built:
+  # `.mix/compile.elixir_scm` (`validate_manifest/1`) and `ebin/<app>.app`
+  # (`validate_app/1`). After that the dependency is reported as not compiled
+  # and the next build recompiles it.
+  def invalidate_build(build_path \\ Mix.Project.app_path()) do
+    app = Mix.Project.config()[:app]
+
+    files = [
+      Path.join([build_path, ".mix", "compile.elixir_scm"]),
+      Path.join([build_path, "ebin", "#{app}.app"])
+    ]
+
+    Mix.shell().error([
+      :red,
+      "Removing #{Enum.map_join(files, " and ", &Path.relative_to(&1, build_path))} " <>
+        "so the next build recompiles #{app} and downloads tdlib_json_cli again",
+      :reset
+    ])
+
+    Enum.each(files, fn file ->
+      case File.rm(file) do
+        :ok ->
+          :ok
+
+        {:error, :enoent} ->
+          :ok
+
+        {:error, reason} ->
+          Mix.shell().error(
+            "Could not remove #{file} (#{:file.format_error(reason)}), " <>
+              "run `mix deps.compile #{app} --force`"
+          )
+      end
+    end)
+
+    :ok
+  end
+
+  defp download(url) do
     Enum.each([:crypto, :public_key, :ssl, :inets], &Mix.ensure_application!/1)
     {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:ssl)
@@ -115,17 +235,17 @@ defmodule Mix.Tasks.Compile.TdlibBinary do
     ]
 
     request = {String.to_charlist(url), []}
-    http_opts = [ssl: ssl_opts, autoredirect: true, timeout: :timer.minutes(5)]
+    http_opts = [ssl: ssl_opts, autoredirect: true, timeout: @attempt_timeout]
 
     case :httpc.request(:get, request, http_opts, body_format: :binary) do
       {:ok, {{_, 200, _}, _headers, body}} ->
-        body
+        {:ok, body}
 
       {:ok, {{_, status, _}, _headers, _body}} ->
-        Mix.raise("Failed to download #{url}: HTTP #{status}")
+        {:error, "HTTP #{status}"}
 
       {:error, reason} ->
-        Mix.raise("Failed to download #{url}: #{inspect(reason)}")
+        {:error, inspect(reason)}
     end
   end
 
