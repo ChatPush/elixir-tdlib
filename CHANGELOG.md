@@ -1,5 +1,10 @@
 # Changelog for elixir-tdlib
 
+## Unreleased
+
+* tdlib_json_cli forces close when stdin hangs up or it receives SIGTERM, SIGHUP or SIGINT, even if the input thread is stuck inside td_json_client_send. The process still exits within 30 seconds
+* Log the CLI exit status, elapsed time and stderr when a session closes TDLib
+
 ## v0.2.1 (2026-12-14)
 
 * Retry the download of the prebuilt tdlib_json_cli up to 3 times. Each attempt is given up after 45 seconds, with pauses of 10 and 30 seconds, so a stuck download fails within 3 minutes

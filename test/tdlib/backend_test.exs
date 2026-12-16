@@ -61,6 +61,74 @@ defmodule TDLib.BackendTest do
     assert log =~ "SIGABRT"
   end
 
+  test "logs a clean close with elapsed time", %{session: session} do
+    write_fake_cli("""
+    #!/bin/sh
+    while IFS= read -r line; do
+      if [ "$line" = "exit" ]; then
+        exit 0
+      fi
+    done
+    """)
+
+    log =
+      capture_log(fn ->
+        {:ok, backend_pid} = Backend.start_link(session)
+        ref = Process.monitor(backend_pid)
+        assert :ok = GenServer.stop(backend_pid)
+        assert_receive {:DOWN, ^ref, :process, ^backend_pid, :normal}, 2_000
+      end)
+
+    assert log =~ "TDLib closed, exit_status=0, elapsed_ms="
+  end
+
+  test "logs a CLI note from stderr on a clean close", %{session: session} do
+    write_fake_cli("""
+    #!/bin/sh
+    while IFS= read -r line; do
+      if [ "$line" = "exit" ]; then
+        echo "tdlib_json_cli: stdin hung up while the input thread was busy, forcing close" >&2
+        exit 0
+      fi
+    done
+    """)
+
+    log =
+      capture_log(fn ->
+        {:ok, backend_pid} = Backend.start_link(session)
+        ref = Process.monitor(backend_pid)
+        assert :ok = GenServer.stop(backend_pid)
+        assert_receive {:DOWN, ^ref, :process, ^backend_pid, :normal}, 2_000
+      end)
+
+    assert log =~ "TDLib closed, exit_status=0"
+    assert log =~ "stdin hung up while the input thread was busy, forcing close"
+  end
+
+  test "logs CLI stderr when close exits without authorizationStateClosed", %{session: session} do
+    write_fake_cli("""
+    #!/bin/sh
+    while IFS= read -r line; do
+      if [ "$line" = "exit" ]; then
+        echo "tdlib_json_cli: no authorizationStateClosed recognized in 30 seconds" >&2
+        exit 1
+      fi
+    done
+    """)
+
+    log =
+      capture_log(fn ->
+        {:ok, backend_pid} = Backend.start_link(session)
+        ref = Process.monitor(backend_pid)
+        assert :ok = GenServer.stop(backend_pid)
+        assert_receive {:DOWN, ^ref, :process, ^backend_pid, :normal}, 2_000
+      end)
+
+    assert log =~ "TDLib port exited with status 1 while closing"
+    assert log =~ "no authorizationStateClosed recognized in 30 seconds"
+    assert log =~ "elapsed_ms="
+  end
+
   test "does not leave a zombie backend when CLI exits immediately", %{session: session} do
     write_fake_cli("""
     #!/bin/sh
