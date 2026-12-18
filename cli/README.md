@@ -45,7 +45,7 @@ On `exit` or EOF on stdin, tdlib-json-cli sends `close` to TDLib and waits up to
 
 While closing, a write to stdout that is not accepted within 100 ms is dropped, together with the rest of the output. The last line may be cut short. On a terminal, a file, a socket, or a pipe on macOS, a write that has started can still block. Then only the 30 seconds apply.
 
-`exit` and EOF are read only after the previous request has been passed to TDLib. TDLib writes its log to stderr from the thread of the call, so make sure stderr is a file or a pipe that is read. Otherwise a full stderr blocks the request and `exit` is never read.
+The input thread reads `exit` and EOF only after the previous request has been passed to TDLib. A full stderr pipe blocks that thread inside the call, so it never sees `exit`. Another thread watches stdin: a hangup, a poll error, or `SIGTERM`, `SIGHUP` or `SIGINT` sets the closing flag and sends `close` anyway. The same 30 second limit then runs, and the process exits. The watcher writes one line to stderr, `tdlib_json_cli:` plus the reason. `exit` or EOF read by the input thread writes nothing. `SIGKILL` still stops the process at once, without flushing. TDLib writes its log to stderr from the thread of the call, so stderr has to be a file or a pipe that is read.
 
 ### Events
 

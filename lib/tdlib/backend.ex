@@ -123,7 +123,7 @@ defmodule TDLib.Backend do
   end
 
   def terminate(_reason, %{port: port} = state) do
-    close_cli(state.name, port)
+    close_cli(state.name, port, state.stderr_path)
     cleanup_stderr_file(state.stderr_path)
     :ok
   end
@@ -142,23 +142,89 @@ defmodule TDLib.Backend do
   # "exit" makes tdlib_json_cli close TDLib, which flushes its databases, and
   # exit. Closing the port right away would leave the CLI running after the
   # session is gone, while its files are copied or opened by a new session.
-  defp close_cli(name, port) do
+  defp close_cli(name, port, stderr_path) do
+    started_ms = System.monotonic_time(:millisecond)
     Port.command(port, "exit\n")
 
     receive do
-      {^port, {:exit_status, 0}} ->
-        :ok
-
       {^port, {:exit_status, status}} ->
-        Logger.warning("#{name}: TDLib port exited with status #{status} while closing")
+        log_close(name, status, elapsed_ms(started_ms), stderr_path)
     after
       @close_timeout ->
-        Logger.warning("#{name}: TDLib did not close in #{@close_timeout} ms, closing the port")
+        Logger.warning(
+          "#{name}: TDLib did not close in #{elapsed_ms(started_ms)} ms, closing the port" <>
+            close_stderr_suffix(stderr_path)
+        )
+
+        # Port.close does not kill the CLI. It closes stdin. The CLI watcher
+        # sees the hangup, forces close, and _exit's within its own 30s even
+        # if the input thread is stuck in td_json_client_send.
         Port.close(port)
+
+        receive do
+          {^port, {:exit_status, status}} ->
+            log_close(name, status, elapsed_ms(started_ms), stderr_path)
+        after
+          1_000 ->
+            Logger.warning(
+              "#{name}: TDLib still running after closing the port, " <>
+                "elapsed_ms=#{elapsed_ms(started_ms)}. stdin is closed; " <>
+                "tdlib_json_cli forces close and exits within 30s of the hangup" <>
+                cli_note_suffix(stderr_path)
+            )
+        end
     end
   rescue
     # The port is already closed
     ArgumentError -> :ok
+  end
+
+  defp elapsed_ms(started_ms), do: System.monotonic_time(:millisecond) - started_ms
+
+  # Exit 0 is the CLI seeing authorizationStateClosed and calling _exit(0).
+  # A non-zero status is the CLI giving up (exit 1 after 30s) or crashing.
+  # The "no authorizationStateClosed" line is on the CLI stderr, not on stdout.
+  defp log_close(name, 0, elapsed_ms, stderr_path) do
+    Logger.info(
+      "#{name}: TDLib closed, exit_status=0, elapsed_ms=#{elapsed_ms}" <>
+        cli_note_suffix(stderr_path)
+    )
+  end
+
+  defp log_close(name, status, elapsed_ms, stderr_path) do
+    Logger.warning(
+      "#{name}: TDLib port exited with status #{status} while closing, " <>
+        "elapsed_ms=#{elapsed_ms}" <>
+        close_signal_suffix(status) <> close_stderr_suffix(stderr_path)
+    )
+  end
+
+  defp close_signal_suffix(status) do
+    case status_to_signal(status) do
+      nil -> ""
+      signal -> ", signal=#{signal}#{signal_name(signal)}"
+    end
+  end
+
+  defp close_stderr_suffix(stderr_path) do
+    case read_stderr_tail(stderr_path) do
+      "" -> ""
+      stderr -> ", stderr=#{inspect(stderr)}"
+    end
+  end
+
+  # TDLib's own stderr is noisy. Keep only the CLI's own lines.
+  defp cli_note_suffix(stderr_path) do
+    notes =
+      stderr_path
+      |> read_stderr_tail()
+      |> String.split("\n", trim: true)
+      |> Enum.filter(&String.contains?(&1, "tdlib_json_cli:"))
+
+    case notes do
+      [] -> ""
+      lines -> ", cli=#{inspect(Enum.join(lines, " | "))}"
+    end
   end
 
   defp shell_quote(value) do
