@@ -38,6 +38,10 @@ std::mutex state_mutex;
 std::condition_variable state_cv;
 std::atomic<bool> closing(false);
 std::atomic<bool> td_closed(false);
+// First caller sends close. The input thread and the stdin watcher both can.
+std::atomic<bool> close_requested(false);
+// Set from a signal handler. The watcher reads it; the handler does not lock.
+volatile sig_atomic_t caught_signal = 0;
 // Becomes readable when closing starts, to wake a poll waiting on stdout.
 int wake_fds[2] = {-1, -1};
 
@@ -51,8 +55,11 @@ bool stdout_broken = false;
 std::atomic<bool> stdout_abandoned(false);
 
 void set_flag(std::atomic<bool> &);
+void request_close(const char *);
+void watch_stdin();
 void proc_thread_input();
 void proc_thread_output();
+void handle_signal(int);
 void write_final_lines(bool);
 bool write_all(int, const char *, size_t);
 void write_line_locked(const char *, size_t);
@@ -65,6 +72,12 @@ int main(int argc, char const *argv[])
     // The reader of stdout may go away before TDLib is closed, writing to it
     // must not kill the process in the middle of closing.
     signal(SIGPIPE, SIG_IGN);
+    // Default SIGTERM would kill the process. Caught, it takes the same close
+    // path as a stdin hangup, so a stuck input thread cannot leave the CLI up.
+    signal(SIGURG, handle_signal);
+    signal(SIGTERM, handle_signal);
+    signal(SIGHUP, handle_signal);
+    signal(SIGINT, handle_signal);
     if (pipe(wake_fds) != 0) {
         // poll ignores a negative fd, waiting on stdout is then woken by the
         // stdout only, and the deadline below still holds
@@ -77,6 +90,9 @@ int main(int argc, char const *argv[])
     // so none is joined: main waits for the flags and leaves via _exit.
     std::thread(proc_thread_input).detach();
     std::thread(proc_thread_output).detach();
+    // Sees stdin hangup even when proc_thread_input is inside td_json_client_send
+    // and therefore cannot read "exit" or EOF itself.
+    std::thread(watch_stdin).detach();
 
     std::unique_lock<std::mutex> lock(state_mutex);
     state_cv.wait(lock, [] { return closing.load(); });
@@ -115,6 +131,70 @@ void set_flag(std::atomic<bool> &flag) {
     state_cv.notify_all();
 }
 
+void handle_signal(int signo) {
+    caught_signal = signo;
+}
+
+// reason == nullptr is a normal "exit" or EOF seen by the input thread.
+// A non-null reason is the watcher forcing close, and is written to stderr.
+void request_close(const char *reason) {
+    if (close_requested.exchange(true)) {
+        return;
+    }
+    if (reason != nullptr && reason[0] != '\0') {
+        std::string line = std::string("tdlib_json_cli: ") + reason + "\n";
+        ssize_t ignored = write(STDERR_FILENO, line.data(), line.size());
+        (void)ignored;
+    }
+    set_flag(closing);
+    if (wake_fds[1] != -1) {
+        char byte = 0;
+        ssize_t ignored = write(wake_fds[1], &byte, 1);
+        (void)ignored;
+    }
+    // td_json_client_send is thread-safe. The input thread may be blocked in
+    // another send; this one still asks TDLib to close, and main _exit's
+    // after close_timeout even if both sends stay stuck.
+    if (!td_closed.load()) {
+        td_json_client_send(client, "{\"@type\":\"close\"}");
+    }
+}
+
+void watch_stdin() {
+    while (!closing.load()) {
+        if (caught_signal != 0) {
+            char message[128];
+            snprintf(message, sizeof(message),
+                     "received signal %d while the input thread was busy, forcing close",
+                     caught_signal);
+            request_close(message);
+            return;
+        }
+
+        pollfd fd;
+        fd.fd = STDIN_FILENO;
+        fd.events = POLLIN;
+        fd.revents = 0;
+        int ready = poll(&fd, 1, 200);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            request_close("stdin poll failed, forcing close");
+            return;
+        }
+        if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            request_close("stdin hung up while the input thread was busy, forcing close");
+            return;
+        }
+        // Data is for the input thread. poll would return immediately while
+        // that data sits unread, so wait before looking again.
+        if (fd.revents & POLLIN) {
+            usleep(200000);
+        }
+    }
+}
+
 void proc_thread_input() {
     std::string input;
     while (std::getline(std::cin, input)) {
@@ -132,16 +212,9 @@ void proc_thread_input() {
         }
         td_json_client_send(client, input.c_str());
     }
-    // Let TDLib flush its database before exiting, on "exit" and on EOF
-    set_flag(closing);
-    if (wake_fds[1] != -1) {
-        char byte = 0;
-        ssize_t ignored = write(wake_fds[1], &byte, 1);
-        (void)ignored;
-    }
-    if (!td_closed) {
-        td_json_client_send(client, "{\"@type\":\"close\"}");
-    }
+    // Let TDLib flush its database before exiting, on "exit" and on EOF.
+    // Quiet: the watcher logs only when this thread never got here.
+    request_close(nullptr);
 }
 
 void proc_thread_output() {

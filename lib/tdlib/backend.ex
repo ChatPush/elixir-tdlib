@@ -11,6 +11,8 @@ defmodule TDLib.Backend do
   @port_opts [:binary, :line, :exit_status]
 
   @stderr_lines_limit 50
+  @transmit_timeout 5_000
+  @retry_ms 10
 
   # How long terminate/2 waits for tdlib_json_cli to close TDLib and exit.
   # The CLI waits up to 30 seconds for authorizationStateClosed and up to 1 more
@@ -18,12 +20,18 @@ defmodule TDLib.Backend do
   # keep it above their sum. Port.close/1 doesn't stop a CLI that is still
   # closing: it keeps writing the databases after the session is gone.
   # Keep it below the shutdown of the backend child in TDLib.Session.
+  @exit_grace_ms 1_500
   @close_timeout :timer.seconds(35)
 
-  defstruct [:name, :port, :stderr_path, buffer: ""]
+  defstruct [:name, :port, :stderr_path, buffer: "", pending: :queue.new()]
 
   def start_link(name) do
     GenServer.start_link(__MODULE__, name, [])
+  end
+
+  def transmit(pid, msg) do
+    deadline = System.monotonic_time(:millisecond) + @transmit_timeout
+    GenServer.call(pid, {:transmit, msg, deadline}, @transmit_timeout)
   end
 
   def init(name) do
@@ -53,12 +61,20 @@ defmodule TDLib.Backend do
 
   ###
 
-  def handle_call({:transmit, msg}, _from, state) do
-    data = msg <> "\n"
-    result = Kernel.send(state.port, {self(), {:command, data}})
+  # Keep callers waiting in order without suspending the port owner.
+  # Only the head of the queue schedules a retry.
+  def handle_call({:transmit, msg, deadline}, from, state) do
+    command = {self(), {:command, msg <> "\n"}}
+    pending = :queue.in({from, command, deadline}, state.pending)
 
-    {:reply, result, state}
+    if :queue.is_empty(state.pending) do
+      transmit_next(%{state | pending: pending})
+    else
+      {:noreply, %{state | pending: pending}}
+    end
   end
+
+  def handle_info(:transmit_next, state), do: transmit_next(state)
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
     meta = build_port_exit_meta(state, status)
@@ -123,12 +139,35 @@ defmodule TDLib.Backend do
   end
 
   def terminate(_reason, %{port: port} = state) do
-    close_cli(state.name, port)
+    close_cli(state.name, port, state.stderr_path)
     cleanup_stderr_file(state.stderr_path)
     :ok
   end
 
   ###
+
+  defp transmit_next(state) do
+    {{:value, {from, command, deadline}}, rest} = :queue.out(state.pending)
+
+    cond do
+      # The caller times out independently. Never replay a stale request.
+      remaining_ms(deadline) == 0 ->
+        advance_queue(state, rest)
+
+      :erlang.send(state.port, command, [:nosuspend]) == :nosuspend ->
+        Process.send_after(self(), :transmit_next, @retry_ms)
+        {:noreply, state}
+
+      true ->
+        GenServer.reply(from, command)
+        advance_queue(state, rest)
+    end
+  end
+
+  defp advance_queue(state, rest) do
+    unless :queue.is_empty(rest), do: send(self(), :transmit_next)
+    {:noreply, %{state | pending: rest}}
+  end
 
   defp open_cli_port(binary, stderr_path) do
     verbosity = "#{@backend_verbosity_level}"
@@ -142,23 +181,133 @@ defmodule TDLib.Backend do
   # "exit" makes tdlib_json_cli close TDLib, which flushes its databases, and
   # exit. Closing the port right away would leave the CLI running after the
   # session is gone, while its files are copied or opened by a new session.
-  defp close_cli(name, port) do
-    Port.command(port, "exit\n")
+  defp close_cli(name, port, stderr_path) do
+    started_ms = System.monotonic_time(:millisecond)
+    {:os_pid, pid} = Port.info(port, :os_pid) || {:os_pid, nil}
+    grace = if send_exit(port), do: @exit_grace_ms, else: 0
+
+    result =
+      with :timeout <- wait_cli(port, pid, started_ms + grace),
+           # A queued exit may never be read. Wake the watcher independently of stdin.
+           # Older CLI builds ignore SIGURG. SIGTERM would interrupt a slow database flush.
+           :ok <- signal_cli(name, pid, "URG"),
+           :timeout <- wait_cli(port, pid, started_ms + @close_timeout) do
+        Logger.warning("#{name}: TDLib close timed out, sending SIGKILL")
+        signal_cli(name, pid, "KILL")
+        # The supervisor enforces the outer 40s deadline.
+        wait_cli(port, pid, :infinity)
+      end
+
+    case result do
+      {:exit_status, status} ->
+        log_close(name, status, elapsed_ms(started_ms), stderr_path)
+
+      :gone ->
+        Logger.warning(
+          "#{name}: CLI exited without exit status, elapsed_ms=#{elapsed_ms(started_ms)}" <>
+            close_stderr_suffix(stderr_path)
+        )
+    end
+  end
+
+  defp wait_cli(port, pid, deadline) do
+    open = Port.info(port) != nil
 
     receive do
-      {^port, {:exit_status, 0}} ->
-        :ok
-
-      {^port, {:exit_status, status}} ->
-        Logger.warning("#{name}: TDLib port exited with status #{status} while closing")
+      {^port, {:exit_status, _} = result} -> result
+      {:EXIT, ^port, _} -> wait_pid(pid, deadline)
     after
-      @close_timeout ->
-        Logger.warning("#{name}: TDLib did not close in #{@close_timeout} ms, closing the port")
-        Port.close(port)
+      if(open, do: remaining_ms(deadline), else: 0) ->
+        if open, do: :timeout, else: wait_pid(pid, deadline)
     end
+  end
+
+  # Pending writes can break the pipe before BEAM reports the exit status.
+  defp wait_pid(nil, _), do: :gone
+
+  defp wait_pid(pid, deadline) do
+    cond do
+      not match?({_, 0}, kill(pid, "0")) ->
+        :gone
+
+      remaining_ms(deadline) == 0 ->
+        :timeout
+
+      true ->
+        Process.sleep(100)
+        wait_pid(pid, deadline)
+    end
+  end
+
+  defp remaining_ms(:infinity), do: :infinity
+  defp remaining_ms(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
+
+  defp send_exit(port) do
+    Port.command(port, "exit\n", [:nosuspend])
   rescue
-    # The port is already closed
-    ArgumentError -> :ok
+    # The CLI may have exited with its status already in the mailbox.
+    ArgumentError -> false
+  end
+
+  defp signal_cli(_name, nil, _signal), do: :ok
+
+  defp signal_cli(name, pid, signal) do
+    case kill(pid, signal) do
+      {_, 0} -> :ok
+      {message, _} -> Logger.warning("#{name}: SIG#{signal} failed: #{message}")
+    end
+  end
+
+  defp kill(pid, signal) do
+    System.cmd("/bin/kill", ["-" <> signal, Integer.to_string(pid)], stderr_to_stdout: true)
+  end
+
+  defp elapsed_ms(started_ms), do: System.monotonic_time(:millisecond) - started_ms
+
+  # Exit 0 is the CLI seeing authorizationStateClosed and calling _exit(0).
+  # A non-zero status is the CLI giving up (exit 1 after 30s) or crashing.
+  # The "no authorizationStateClosed" line is on the CLI stderr, not on stdout.
+  defp log_close(name, 0, elapsed_ms, stderr_path) do
+    Logger.info(
+      "#{name}: TDLib closed, exit_status=0, elapsed_ms=#{elapsed_ms}" <>
+        cli_note_suffix(stderr_path)
+    )
+  end
+
+  defp log_close(name, status, elapsed_ms, stderr_path) do
+    Logger.warning(
+      "#{name}: TDLib port exited with status #{status} while closing, " <>
+        "elapsed_ms=#{elapsed_ms}" <>
+        close_signal_suffix(status) <> close_stderr_suffix(stderr_path)
+    )
+  end
+
+  defp close_signal_suffix(status) do
+    case status_to_signal(status) do
+      nil -> ""
+      signal -> ", signal=#{signal}#{signal_name(signal)}"
+    end
+  end
+
+  defp close_stderr_suffix(stderr_path) do
+    case read_stderr_tail(stderr_path) do
+      "" -> ""
+      stderr -> ", stderr=#{inspect(stderr)}"
+    end
+  end
+
+  # TDLib's own stderr is noisy. Keep only the CLI's own lines.
+  defp cli_note_suffix(stderr_path) do
+    notes =
+      stderr_path
+      |> read_stderr_tail()
+      |> String.split("\n", trim: true)
+      |> Enum.filter(&String.contains?(&1, "tdlib_json_cli:"))
+
+    case notes do
+      [] -> ""
+      lines -> ", cli=#{inspect(Enum.join(lines, " | "))}"
+    end
   end
 
   defp shell_quote(value) do
