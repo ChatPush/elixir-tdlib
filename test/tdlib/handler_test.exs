@@ -10,7 +10,7 @@ defmodule TDLib.HandlerTest do
 
     def init(parent), do: {:ok, parent}
 
-    def handle_call({:transmit, msg}, _from, parent) do
+    def handle_call({:transmit, msg, _deadline}, _from, parent) do
       send(parent, {:transmitted, msg})
       {:reply, :ok, parent}
     end
@@ -38,7 +38,8 @@ defmodule TDLib.HandlerTest do
 
     Handler.handle_object(json, session)
 
-    assert_receive {:recv, %Object.UpdateAuthorizationState{
+    assert_receive {:recv,
+                    %Object.UpdateAuthorizationState{
                       authorization_state: %Object.AuthorizationStateReady{}
                     }}
   end
@@ -51,7 +52,8 @@ defmodule TDLib.HandlerTest do
 
     Handler.handle_object(json, session)
 
-    assert_receive {:recv, %Object.UpdateAuthorizationState{
+    assert_receive {:recv,
+                    %Object.UpdateAuthorizationState{
                       authorization_state: %Object.AuthorizationStateReady{}
                     }}
   end

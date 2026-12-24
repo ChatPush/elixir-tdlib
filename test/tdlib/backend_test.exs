@@ -168,6 +168,41 @@ defmodule TDLib.BackendTest do
     assert File.exists?(closed_marker)
   end
 
+  test "retries pending commands in order and skips expired requests", %{session: session} do
+    path = Application.fetch_env!(:tdlib, :backend_binary)
+
+    write_fake_cli("""
+    #!/bin/sh
+    while [ ! -f '#{path}.ready' ]; do sleep 0.05; done
+    exec awk '/^exit$/ {exit} !/^x/ {print}' > '#{path}.received'
+    """)
+
+    {:ok, backend} = Backend.start_link(session)
+    fill_port(:sys.get_state(backend).port)
+
+    first = request_transmit(backend, "first")
+    request_transmit(backend, "expired", 20)
+    last = request_transmit(backend, "last")
+    assert :timeout = :gen_server.wait_response(first, 100)
+    File.touch!("#{path}.ready")
+
+    assert {:reply, {^backend, {:command, "first\n"}}} = :gen_server.wait_response(first, 2_000)
+    assert {:reply, {^backend, {:command, "last\n"}}} = :gen_server.wait_response(last, 2_000)
+    assert {^backend, {:command, "public\n"}} = TDLib.transmit(session, "public")
+    GenServer.stop(backend)
+    assert File.read!("#{path}.received") == "first\nlast\npublic\n"
+  end
+
+  defp fill_port(port) do
+    data = String.duplicate("xxx\n", 16_384)
+    assert Enum.any?(1..100, fn _ -> not Port.command(port, data, [:nosuspend]) end)
+  end
+
+  defp request_transmit(backend, message, timeout \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    :gen_server.send_request(backend, {:transmit, message, deadline})
+  end
+
   for queue <- [:empty, :full] do
     test "waits for a stuck CLI to exit with queue #{queue}", %{session: session} do
       write_fake_cli("""
@@ -189,9 +224,9 @@ defmodule TDLib.BackendTest do
                end)
 
         if unquote(queue) == :full do
-          data = String.duplicate("x", 65_536)
-          assert Enum.any?(1..100, fn _ -> not Port.command(port, data, [:nosuspend]) end)
-          assert {:error, :busy} = GenServer.call(backend, {:transmit, "test"}, 1_000)
+          fill_port(port)
+          request = request_transmit(backend, "test")
+          assert :timeout = :gen_server.wait_response(request, 50)
         end
 
         log = capture_log(fn -> GenServer.stop(backend, :normal, 5_000) end)

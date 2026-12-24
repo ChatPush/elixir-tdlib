@@ -2,8 +2,8 @@
 
 ## v0.2.2 (2026-12-18)
 
-* tdlib_json_cli forces close when stdin hangs up or it receives SIGTERM, SIGHUP or SIGINT, even if the input thread is stuck inside td_json_client_send. The process still exits within 30 seconds
-* Wait for the CLI process to exit before completing shutdown, even with a full port queue. `TDLib.transmit/2` returns `{:error, :busy}` when the queue cannot accept a command
+* tdlib_json_cli forces close when stdin hangs up or it receives SIGURG, SIGTERM, SIGHUP or SIGINT, even if the input thread is stuck inside td_json_client_send. The process still exits within 30 seconds
+* Wait for the CLI process to exit before completing shutdown, even with a full port queue
 * Log the CLI exit status, elapsed time and stderr when a session closes TDLib
 
 ## v0.2.1 (2026-12-14)

@@ -162,7 +162,7 @@ defmodule TDLib.Handler do
     case StateHolder.get_state(session) |> Map.get(:backend_pid) do
       pid when is_pid(pid) ->
         Logger.info("#{session}: sending #{type}")
-        GenServer.call(pid, {:transmit, msg})
+        TDLib.Backend.transmit(pid, msg)
 
       _ ->
         Logger.warning("#{session}: backend not ready, cannot send #{type}")

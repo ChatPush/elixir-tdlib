@@ -11,6 +11,8 @@ defmodule TDLib.Backend do
   @port_opts [:binary, :line, :exit_status]
 
   @stderr_lines_limit 50
+  @transmit_timeout 5_000
+  @retry_ms 10
 
   # How long terminate/2 waits for tdlib_json_cli to close TDLib and exit.
   # The CLI waits up to 30 seconds for authorizationStateClosed and up to 1 more
@@ -21,10 +23,15 @@ defmodule TDLib.Backend do
   @exit_grace_ms 1_500
   @close_timeout :timer.seconds(35)
 
-  defstruct [:name, :port, :stderr_path, buffer: ""]
+  defstruct [:name, :port, :stderr_path, buffer: "", pending: :queue.new()]
 
   def start_link(name) do
     GenServer.start_link(__MODULE__, name, [])
+  end
+
+  def transmit(pid, msg) do
+    deadline = System.monotonic_time(:millisecond) + @transmit_timeout
+    GenServer.call(pid, {:transmit, msg, deadline}, @transmit_timeout)
   end
 
   def init(name) do
@@ -54,16 +61,20 @@ defmodule TDLib.Backend do
 
   ###
 
-  def handle_call({:transmit, msg}, _from, state) do
-    data = msg <> "\n"
-    command = {self(), {:command, data}}
+  # Keep callers waiting in order without suspending the port owner.
+  # Only the head of the queue schedules a retry.
+  def handle_call({:transmit, msg, deadline}, from, state) do
+    command = {self(), {:command, msg <> "\n"}}
+    pending = :queue.in({from, command, deadline}, state.pending)
 
-    # A suspended sender cannot handle supervisor shutdown either.
-    case :erlang.send(state.port, command, [:nosuspend]) do
-      :ok -> {:reply, command, state}
-      :nosuspend -> {:reply, {:error, :busy}, state}
+    if :queue.is_empty(state.pending) do
+      transmit_next(%{state | pending: pending})
+    else
+      {:noreply, %{state | pending: pending}}
     end
   end
+
+  def handle_info(:transmit_next, state), do: transmit_next(state)
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
     meta = build_port_exit_meta(state, status)
@@ -134,6 +145,29 @@ defmodule TDLib.Backend do
   end
 
   ###
+
+  defp transmit_next(state) do
+    {{:value, {from, command, deadline}}, rest} = :queue.out(state.pending)
+
+    cond do
+      # The caller times out independently. Never replay a stale request.
+      remaining_ms(deadline) == 0 ->
+        advance_queue(state, rest)
+
+      :erlang.send(state.port, command, [:nosuspend]) == :nosuspend ->
+        Process.send_after(self(), :transmit_next, @retry_ms)
+        {:noreply, state}
+
+      true ->
+        GenServer.reply(from, command)
+        advance_queue(state, rest)
+    end
+  end
+
+  defp advance_queue(state, rest) do
+    unless :queue.is_empty(rest), do: send(self(), :transmit_next)
+    {:noreply, %{state | pending: rest}}
+  end
 
   defp open_cli_port(binary, stderr_path) do
     verbosity = "#{@backend_verbosity_level}"

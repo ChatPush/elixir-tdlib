@@ -72,7 +72,7 @@ defmodule TDLib do
 
   @doc """
   Transmit a message over the session identified by `session_name`.
-  Returns `{:error, :busy}` if the port queue is full and the message was not sent.
+  Waits up to 5 seconds for the port to accept the message.
 
   The parameter `msg` must be a struct (any map in reality) since it is
   directly encoded into JSON and transmitted via TDLib. You should use the
@@ -94,7 +94,7 @@ defmodule TDLib do
 
   def transmit(session_name, json) when is_binary(json) do
     backend_pid = StateHolder.get_state(session_name) |> Map.get(:backend_pid)
-    GenServer.call(backend_pid, {:transmit, json})
+    TDLib.Backend.transmit(backend_pid, json)
   end
 
   @doc false
