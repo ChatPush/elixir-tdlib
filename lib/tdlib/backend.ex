@@ -155,7 +155,8 @@ defmodule TDLib.Backend do
     result =
       with :timeout <- wait_cli(port, pid, started_ms + grace),
            # A queued exit may never be read. Wake the watcher independently of stdin.
-           :ok <- signal_cli(name, pid, "TERM"),
+           # Older CLI builds ignore SIGURG. SIGTERM would interrupt a slow database flush.
+           :ok <- signal_cli(name, pid, "URG"),
            :timeout <- wait_cli(port, pid, started_ms + @close_timeout) do
         Logger.warning("#{name}: TDLib close timed out, sending SIGKILL")
         signal_cli(name, pid, "KILL")

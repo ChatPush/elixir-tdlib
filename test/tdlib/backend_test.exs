@@ -147,7 +147,7 @@ defmodule TDLib.BackendTest do
     end)
   end
 
-  test "waits for the CLI to close TDLib when shut down by its supervisor", %{session: session} do
+  test "allows an older CLI to finish flushing past the watcher grace period", %{session: session} do
     closed_marker =
       Path.join(Path.dirname(Application.get_env(:tdlib, :backend_binary)), "closed")
 
@@ -155,7 +155,7 @@ defmodule TDLib.BackendTest do
     #!/bin/sh
     while IFS= read -r line; do
       if [ "$line" = exit ]; then
-        sleep 1
+        sleep 2
         touch '#{closed_marker}'
         exit 0
       fi
@@ -172,7 +172,7 @@ defmodule TDLib.BackendTest do
     test "waits for a stuck CLI to exit with queue #{queue}", %{session: session} do
       write_fake_cli("""
       #!/bin/sh
-      trap 'sleep 0.2; exit 1' TERM
+      trap 'sleep 0.2; exit 1' URG
       echo ready >&2
       while true; do sleep 0.1; done
       """)

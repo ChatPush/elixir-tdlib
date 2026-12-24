@@ -74,6 +74,7 @@ int main(int argc, char const *argv[])
     signal(SIGPIPE, SIG_IGN);
     // Default SIGTERM would kill the process. Caught, it takes the same close
     // path as a stdin hangup, so a stuck input thread cannot leave the CLI up.
+    signal(SIGURG, handle_signal);
     signal(SIGTERM, handle_signal);
     signal(SIGHUP, handle_signal);
     signal(SIGINT, handle_signal);
