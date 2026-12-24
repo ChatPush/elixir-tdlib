@@ -168,6 +168,44 @@ defmodule TDLib.BackendTest do
     assert File.exists?(closed_marker)
   end
 
+  for queue <- [:empty, :full] do
+    test "waits for a stuck CLI to exit with queue #{queue}", %{session: session} do
+      write_fake_cli("""
+      #!/bin/sh
+      trap 'sleep 0.2; exit 1' TERM
+      echo ready >&2
+      while true; do sleep 0.1; done
+      """)
+
+      {:ok, backend} = Backend.start_link(session)
+      %{port: port, stderr_path: path} = :sys.get_state(backend)
+      {:os_pid, pid} = Port.info(port, :os_pid)
+      pid = Integer.to_string(pid)
+
+      try do
+        assert Enum.any?(1..100, fn _ ->
+                 Process.sleep(10)
+                 File.read(path) == {:ok, "ready\n"}
+               end)
+
+        if unquote(queue) == :full do
+          data = String.duplicate("x", 65_536)
+          assert Enum.any?(1..100, fn _ -> not Port.command(port, data, [:nosuspend]) end)
+          assert {:error, :busy} = GenServer.call(backend, {:transmit, "test"}, 1_000)
+        end
+
+        log = capture_log(fn -> GenServer.stop(backend, :normal, 5_000) end)
+
+        assert log =~ "TDLib port exited with status 1 while closing" or
+                 log =~ "CLI exited without exit status"
+
+        assert {_, 1} = System.cmd("/bin/kill", ["-0", pid], stderr_to_stdout: true)
+      after
+        if Port.info(port), do: System.cmd("/bin/kill", ["-KILL", pid], stderr_to_stdout: true)
+      end
+    end
+  end
+
   describe "session teardown" do
     setup do
       Process.flag(:trap_exit, true)

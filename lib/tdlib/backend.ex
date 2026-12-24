@@ -18,6 +18,7 @@ defmodule TDLib.Backend do
   # keep it above their sum. Port.close/1 doesn't stop a CLI that is still
   # closing: it keeps writing the databases after the session is gone.
   # Keep it below the shutdown of the backend child in TDLib.Session.
+  @exit_grace_ms 1_500
   @close_timeout :timer.seconds(35)
 
   defstruct [:name, :port, :stderr_path, buffer: ""]
@@ -55,9 +56,13 @@ defmodule TDLib.Backend do
 
   def handle_call({:transmit, msg}, _from, state) do
     data = msg <> "\n"
-    result = Kernel.send(state.port, {self(), {:command, data}})
+    command = {self(), {:command, data}}
 
-    {:reply, result, state}
+    # A suspended sender cannot handle supervisor shutdown either.
+    case :erlang.send(state.port, command, [:nosuspend]) do
+      :ok -> {:reply, command, state}
+      :nosuspend -> {:reply, {:error, :busy}, state}
+    end
   end
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
@@ -144,39 +149,82 @@ defmodule TDLib.Backend do
   # session is gone, while its files are copied or opened by a new session.
   defp close_cli(name, port, stderr_path) do
     started_ms = System.monotonic_time(:millisecond)
-    Port.command(port, "exit\n")
+    {:os_pid, pid} = Port.info(port, :os_pid) || {:os_pid, nil}
+    grace = if send_exit(port), do: @exit_grace_ms, else: 0
 
-    receive do
-      {^port, {:exit_status, status}} ->
+    result =
+      with :timeout <- wait_cli(port, pid, started_ms + grace),
+           # A queued exit may never be read. Wake the watcher independently of stdin.
+           :ok <- signal_cli(name, pid, "TERM"),
+           :timeout <- wait_cli(port, pid, started_ms + @close_timeout) do
+        Logger.warning("#{name}: TDLib close timed out, sending SIGKILL")
+        signal_cli(name, pid, "KILL")
+        # The supervisor enforces the outer 40s deadline.
+        wait_cli(port, pid, :infinity)
+      end
+
+    case result do
+      {:exit_status, status} ->
         log_close(name, status, elapsed_ms(started_ms), stderr_path)
-    after
-      @close_timeout ->
+
+      :gone ->
         Logger.warning(
-          "#{name}: TDLib did not close in #{elapsed_ms(started_ms)} ms, closing the port" <>
+          "#{name}: CLI exited without exit status, elapsed_ms=#{elapsed_ms(started_ms)}" <>
             close_stderr_suffix(stderr_path)
         )
-
-        # Port.close does not kill the CLI. It closes stdin. The CLI watcher
-        # sees the hangup, forces close, and _exit's within its own 30s even
-        # if the input thread is stuck in td_json_client_send.
-        Port.close(port)
-
-        receive do
-          {^port, {:exit_status, status}} ->
-            log_close(name, status, elapsed_ms(started_ms), stderr_path)
-        after
-          1_000 ->
-            Logger.warning(
-              "#{name}: TDLib still running after closing the port, " <>
-                "elapsed_ms=#{elapsed_ms(started_ms)}. stdin is closed; " <>
-                "tdlib_json_cli forces close and exits within 30s of the hangup" <>
-                cli_note_suffix(stderr_path)
-            )
-        end
     end
+  end
+
+  defp wait_cli(port, pid, deadline) do
+    open = Port.info(port) != nil
+
+    receive do
+      {^port, {:exit_status, _} = result} -> result
+      {:EXIT, ^port, _} -> wait_pid(pid, deadline)
+    after
+      if(open, do: remaining_ms(deadline), else: 0) ->
+        if open, do: :timeout, else: wait_pid(pid, deadline)
+    end
+  end
+
+  # Pending writes can break the pipe before BEAM reports the exit status.
+  defp wait_pid(nil, _), do: :gone
+
+  defp wait_pid(pid, deadline) do
+    cond do
+      not match?({_, 0}, kill(pid, "0")) ->
+        :gone
+
+      remaining_ms(deadline) == 0 ->
+        :timeout
+
+      true ->
+        Process.sleep(100)
+        wait_pid(pid, deadline)
+    end
+  end
+
+  defp remaining_ms(:infinity), do: :infinity
+  defp remaining_ms(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
+
+  defp send_exit(port) do
+    Port.command(port, "exit\n", [:nosuspend])
   rescue
-    # The port is already closed
-    ArgumentError -> :ok
+    # The CLI may have exited with its status already in the mailbox.
+    ArgumentError -> false
+  end
+
+  defp signal_cli(_name, nil, _signal), do: :ok
+
+  defp signal_cli(name, pid, signal) do
+    case kill(pid, signal) do
+      {_, 0} -> :ok
+      {message, _} -> Logger.warning("#{name}: SIG#{signal} failed: #{message}")
+    end
+  end
+
+  defp kill(pid, signal) do
+    System.cmd("/bin/kill", ["-" <> signal, Integer.to_string(pid)], stderr_to_stdout: true)
   end
 
   defp elapsed_ms(started_ms), do: System.monotonic_time(:millisecond) - started_ms
